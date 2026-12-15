@@ -9,6 +9,7 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import {
 	contentText,
 	getCurrentSystemMessage,
+	type Message,
 	normalizeContext,
 	type RetryCallbacks,
 	type RetryPolicy,
@@ -625,13 +626,23 @@ export async function completeSummarization(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 ): Promise<AssistantMessage> {
-	// Avoid cache writes for one-off summaries. Reuse caller-supplied routing when available;
-	// callers without a session ID, including branch summaries, receive a fresh routing ID.
+	// Standalone and branch summaries use fresh routing unless explicitly supplied.
 	const requestOptions: SimpleStreamOptions = {
 		...options,
 		cacheRetention: "none",
 		sessionId: options.sessionId ?? uuidv7(),
 	};
+	return requestSummary(model, context, requestOptions, streamFn, retry, callbacks);
+}
+
+async function requestSummary(
+	model: Model<any>,
+	context: TranscriptContext,
+	requestOptions: SimpleStreamOptions,
+	streamFn?: StreamFn,
+	retry?: RetryPolicy,
+	callbacks?: RetryCallbacks,
+): Promise<AssistantMessage> {
 	const produce = async (): Promise<AssistantMessage> =>
 		streamFn
 			? (await streamFn(model, context, requestOptions)).result()
@@ -712,7 +723,6 @@ export async function generateSummaryWithUsage(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 ): Promise<{ text: string; usage: Usage }> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
@@ -723,7 +733,6 @@ export async function generateSummaryWithUsage(
 	const llmMessages = convertToLlm(currentMessages);
 	const conversationText = serializeConversation(llmMessages);
 
-	// Build the prompt with conversation wrapped in tags
 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
 	if (previousSummary) {
 		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
@@ -731,7 +740,6 @@ export async function generateSummaryWithUsage(
 	promptText += basePrompt;
 
 	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
-
 	const response = await completeSummarization(
 		model,
 		buildSummarizationContext(promptText),
@@ -740,7 +748,10 @@ export async function generateSummaryWithUsage(
 		retry,
 		callbacks,
 	);
+	return summaryResult(response);
+}
 
+function summaryResult(response: AssistantMessage): { text: string; usage: Usage } {
 	const failure = getSummarizationFailure(response, "Summarization");
 	if (failure) {
 		throw new Error(failure);
@@ -765,6 +776,10 @@ export interface CompactionPreparation {
 	messagesToSummarize: AgentMessage[];
 	/** Messages that will be turned into turn prefix summary (if splitting) */
 	turnPrefixMessages: AgentMessage[];
+	/** Projected prefix, including system state and any previous checkpoint, up to the cut. */
+	cacheContextMessages?: AgentMessage[];
+	/** Tail kept verbatim in the session, available to preserve the last request's cache prefix. */
+	cacheRetainedMessages?: AgentMessage[];
 	/** Whether this is a split turn (cut point in middle of turn) */
 	isSplitTurn: boolean;
 	tokensBefore: number;
@@ -916,6 +931,8 @@ export function prepareCompaction(
 		firstKeptEntryId,
 		messagesToSummarize,
 		turnPrefixMessages,
+		cacheContextMessages: projectedEntries.slice(0, cutPoint.firstKeptEntryIndex).flatMap((entry) => entry.messages),
+		cacheRetainedMessages: projectedEntries.slice(cutPoint.firstKeptEntryIndex).flatMap((entry) => entry.messages),
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -943,13 +960,42 @@ Create a concise checkpoint of the user's request and the progress shown above. 
 
 Only summarize information explicitly present above. Do not infer or recreate later messages.`;
 
+const TURN_HEADING = "**Turn Context (split turn):**";
+
+const REPLAY_GUIDANCE = `Write the shortest self-contained handoff that supports continued work. Aim for under 2,000 tokens total across all sections, much less for simple tasks. Prioritize correctness over this target.
+Keep active user constraints, unresolved requests, decisions that still apply, blockers and the next action. State each fact once. Merge completed work by outcome. Omit superseded plans, routine tool logs and repeated experiments. File lists are appended separately. Include exact paths, identifiers and errors only where needed to resume.`;
+
+function replayInstructions(
+	preparation: CompactionPreparation,
+	retained: AgentMessage[],
+	customInstructions?: string,
+): string {
+	const history = preparation.previousSummary
+		? `Rewrite the earlier checkpoint into one current summary. Incorporate new facts and replace outdated status. Fold any previous split-turn notes into the relevant sections.\n${SUMMARIZATION_PROMPT}`
+		: SUMMARIZATION_PROMPT;
+	let prompt = history;
+	if (preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0) {
+		const turn = `Summarize only the final user request before these instructions and the work following it.\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+		prompt =
+			preparation.messagesToSummarize.length === 0
+				? turn
+				: `Produce both parts in one response. First summarize the history before the final user request.\n${history}\n\nThen append the following separator and heading verbatim, followed by the turn checkpoint:\n\n---\n\n${TURN_HEADING}\n\n${turn}`;
+	}
+	let boundary = "";
+	if (retained.length > 0) {
+		const users = retained.filter((message) => message.role === "user").length;
+		boundary = `The last ${retained.length} messages before this instruction (starting with ${retained[0].role}, including ${users} user messages) are retained verbatim. Exclude them entirely. All references below to the final user request and subsequent work apply only to the earlier history.\n\n`;
+	}
+	return `${SUMMARIZATION_SYSTEM_PROMPT}\n\n${boundary}${REPLAY_GUIDANCE}\n\n${prompt}${customInstructions ? `\n\nAdditional focus: ${customInstructions}` : ""}`;
+}
+
 /**
  * Generate summaries for compaction using prepared data.
  * Returns CompactionResult - SessionManager adds uuid/parentUuid when saving.
  *
  * @param preparation - Pre-calculated preparation from prepareCompaction()
  * @param customInstructions - Optional custom focus for the summary
- * @param sessionId - Optional routing session ID forwarded without enabling prompt caching
+ * @param sessionId - Current session routing for GPT replay, or a standalone routing ID.
  */
 export async function compact(
 	preparation: CompactionPreparation,
@@ -964,11 +1010,13 @@ export async function compact(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	convertPrefix: (messages: AgentMessage[]) => Message[] | Promise<Message[]> = convertToLlm,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,
 		turnPrefixMessages,
+		cacheContextMessages,
 		isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -979,7 +1027,48 @@ export async function compact(
 	let summary: string;
 	let summaryUsage: Usage;
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
+	if (sessionId && cacheContextMessages && /^gpt-/i.test(model.id)) {
+		// Preserve the latest request prefix only when there is room for the checkpoint.
+		const retained =
+			tokensBefore + Math.max(preparation.settings.reserveTokens, DEFAULT_COMPACTION_SETTINGS.reserveTokens) <=
+			model.contextWindow
+				? (preparation.cacheRetainedMessages ?? [])
+				: [];
+		const messages = await convertPrefix(
+			retained.length ? [...cacheContextMessages, ...retained] : cacheContextMessages,
+		);
+		const context = normalizeContext({
+			messages: [
+				...messages,
+				{
+					role: "user",
+					content: [{ type: "text", text: replayInstructions(preparation, retained, customInstructions) }],
+					timestamp: Date.now(),
+				},
+			],
+		});
+		const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
+		const response = await requestSummary(
+			model,
+			context,
+			{
+				...options,
+				// Inherit the provider's normal retention policy, including PI_CACHE_RETENTION.
+				disableContinuation: true,
+				toolChoice: "none",
+			},
+			streamFn,
+			retry,
+			callbacks,
+		);
+		const result = summaryResult(response);
+		if (!result.text.trim()) throw new Error("Summarization returned an empty checkpoint");
+		summary = result.text;
+		summaryUsage = result.usage;
+		if (isSplitTurn && turnPrefixMessages.length > 0 && messagesToSummarize.length === 0) {
+			summary = `${previousSummary ?? "No prior history."}\n\n---\n\n${TURN_HEADING}\n\n${summary}`;
+		}
+	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
 		let historyText = previousSummary ?? "No prior history.";
 		let historyUsage: Usage | undefined;
 		if (messagesToSummarize.length > 0) {
@@ -1017,7 +1106,7 @@ export async function compact(
 			customInstructions,
 		);
 		// Merge into single summary
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
+		summary = `${historyText}\n\n---\n\n${TURN_HEADING}\n\n${turnPrefixResult.text}`;
 		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
 	} else {
 		// Just generate history summary

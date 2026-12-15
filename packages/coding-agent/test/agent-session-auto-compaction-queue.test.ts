@@ -56,6 +56,31 @@ describe("AgentSession auto-compaction queue resume", () => {
 		}
 	});
 
+	it("shares the agent's routing and payload transformation for GPT compaction", async () => {
+		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		const agent = session.agent;
+		agent.state.model = { ...session.model!, id: "gpt-test" };
+		agent.sessionId = "normal-request-route";
+		agent.onPayload = () => ({ prompt_cache_key: "transformed" });
+		sessionManager.appendMessage({ role: "user", content: "Earlier task", timestamp: 1 });
+		sessionManager.appendMessage(fauxAssistantMessage("Earlier response"));
+		sessionManager.appendMessage({ role: "user", content: "Keep this task", timestamp: 2 });
+		agent.state.messages = sessionManager.buildSessionContext().messages;
+		const requests = vi.fn();
+		agent.streamFunction = async (model, context, options) => {
+			requests(options?.sessionId, await options?.onPayload?.(context, model), options?.cacheRetention);
+			const stream = createAssistantMessageEventStream();
+			stream.push({ type: "done", reason: "stop", message: fauxAssistantMessage("checkpoint") });
+			return stream;
+		};
+		await session.compact();
+		expect(requests).toHaveBeenCalledExactlyOnceWith(
+			"normal-request-route",
+			{ prompt_cache_key: "transformed" },
+			undefined,
+		);
+	});
+
 	it("should resume after threshold compaction when only agent-level queued messages exist", async () => {
 		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
 		const model = session.model!;

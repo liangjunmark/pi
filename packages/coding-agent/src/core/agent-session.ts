@@ -2971,6 +2971,8 @@ export class AgentSession {
 	): Promise<CompactionResult> {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		const request = await this._getSummarizationRequestAuth(model, signal);
+		const replay =
+			reason !== "overflow" && /^gpt-/i.test(request.model.id) && modelsAreEqual(request.model, this._limitsModel());
 		return compact(
 			preparation,
 			request.model,
@@ -2979,11 +2981,25 @@ export class AgentSession {
 			customInstructions,
 			signal,
 			request.thinkingLevel,
-			this.agent.streamFunction,
+			replay
+				? (model, context, options) =>
+						this.agent.streamFunction(model, context, {
+							...options,
+							onPayload: this.agent.onPayload,
+							onResponse: this.agent.onResponse,
+							onProviderStreamEvent: this.agent.onProviderStreamEvent,
+							transport: this.agent.transport,
+							thinkingBudgets: this.agent.thinkingBudgets,
+						})
+				: this.agent.streamFunction,
 			request.env,
 			this.settingsManager.getRetrySettings(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
-			undefined, // sessionId
+			replay ? (this.agent.sessionId ?? this.sessionManager.getSessionId()) : undefined,
+			async (prefix) => {
+				const messages = this.agent.transformContext ? await this.agent.transformContext(prefix, signal) : prefix;
+				return this.agent.convertToLlm(messages);
+			},
 		);
 	}
 
