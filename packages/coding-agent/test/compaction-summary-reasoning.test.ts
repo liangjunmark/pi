@@ -17,6 +17,7 @@ import {
 	prepareCompaction,
 } from "../src/core/compaction/index.ts";
 import { convertToLlm } from "../src/core/messages.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 
 const { completeSimpleMock } = vi.hoisted(() => ({
 	completeSimpleMock: vi.fn(),
@@ -549,7 +550,7 @@ describe("compaction replay policy", () => {
 		provider: "cc-switch-deep-seek",
 	} as Model<any>;
 
-	it("matches only GPT and the tested Flash provider/model/API combination", () => {
+	it("matches GPT and the tested Flash provider/model/API combination", () => {
 		expect(
 			getCompactionReplayPolicy({
 				...flash,
@@ -566,6 +567,148 @@ describe("compaction replay policy", () => {
 		]) {
 			expect(getCompactionReplayPolicy(wrong)).toBe("standard");
 		}
+	});
+});
+
+describe("Claude session replay", () => {
+	const model = { ...createModel(true), provider: "doumi-copy", id: "claude-haiku-5-5", contextWindow: 32000 };
+	const response: AssistantMessage = { ...mockSummaryResponse, provider: model.provider, model: model.id };
+	const call: AssistantMessage = {
+		...response,
+		stopReason: "toolUse",
+		content: [{ type: "toolCall", id: "toolu_27", name: "read", arguments: {} }],
+	};
+	const result: AgentMessage = {
+		role: "toolResult",
+		toolCallId: "toolu_27",
+		toolName: "read",
+		isError: false,
+		timestamp: 2,
+		content: [{ type: "text", text: `${"report ".repeat(400)}E_LILAC_942` }],
+	};
+	const update: AgentMessage = { role: "system", content: "updated system", timestamp: 4 };
+	const tail: AgentMessage[] = [response, update, { role: "user", content: "RAVEN-336", timestamp: 5 }];
+	const turn = "## Original Request\nReview\n## Progress So Far\nBlocked\n## Context Needed to Continue\nE_LILAC_942";
+	const both = `## Goal\nReview\n\n---\n\n**Turn Context (split turn):**\n\n${turn}`;
+
+	function replay(history: AgentMessage[], answer: string | AssistantMessage) {
+		const prefix = [...messages, call, result];
+		const preparation: CompactionPreparation = {
+			firstKeptEntryId: "keep",
+			messagesToSummarize: history,
+			turnPrefixMessages: prefix,
+			isSplitTurn: true,
+			cacheContextMessages: [...history, ...prefix],
+			cacheRetainedMessages: tail,
+			tokensBefore: 1200,
+			previousSummary: history.length ? undefined : "prior checkpoint",
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 1 },
+		};
+		completeSimpleMock
+			.mockReset()
+			.mockResolvedValue(
+				typeof answer === "string" ? { ...response, content: [{ type: "text", text: answer }] } : answer,
+			);
+		return compact(
+			preparation,
+			model,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"medium",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"claude-session",
+			(input) => {
+				expect(input).toEqual([...history, ...prefix]);
+				return structuredClone(convertToLlm(input));
+			},
+		);
+	}
+
+	it("keeps the tool result but excludes later tasks before conversion", async () => {
+		expect(getCompactionReplayPolicy(model)).toBe("claude");
+		expect(getCompactionReplayPolicy({ ...model, api: "openai-responses" })).toBe("standard");
+		const out = await replay([...messages, response], both);
+		expect(out.firstKeptEntryId).toBe("keep");
+		expect(out.summary).toBe(both);
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		const [actual, context, options] = completeSimpleMock.mock.calls[0];
+		expect(actual).toBe(model);
+		expect(options).toMatchObject({ sessionId: "claude-session", reasoning: "medium", disableContinuation: true });
+		expect(options.toolChoice).toBe("none");
+		expect(options.cacheRetention).toBeUndefined();
+		expect(context.messages.slice(-3, -1)).toEqual([call, result]);
+		expect(context.messages.at(-1).content[0].text).toContain("Do not call tools.");
+	});
+
+	it("rejects a tool call without retrying if the provider ignores tool choice", async () => {
+		await expect(replay([...messages, response], call)).rejects.toThrow("Summarization attempted to call a tool");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		expect(completeSimpleMock.mock.calls[0][2].toolChoice).toBe("none");
+	});
+
+	it("uses historical prompt and tools for Haiku replay but the latest state for continuation", async () => {
+		const session = SessionManager.inMemory();
+		const tool = { name: "read", description: "Read", parameters: { type: "object" } };
+		const initial: AgentMessage = { role: "system", content: "initial", toolsAdded: [tool], timestamp: 0 };
+		session.appendMessage(initial);
+		session.appendMessage({ role: "user", content: "Earlier task", timestamp: 1 });
+		session.appendMessage(response);
+		const kept = session.appendMessage({ role: "user", content: "RAVEN-336".repeat(100), timestamp: 3 });
+		session.appendMessage({ ...update, toolsRemoved: [{ name: "read" }], toolsAdded: [{ ...tool, name: "edit" }] });
+		session.appendMessage(response);
+		const current = () =>
+			collapseSystemMessages(normalizeContext({ messages: convertToLlm(session.buildSessionContext().messages) }))
+				.messages;
+		const before = current();
+		const preparation = prepareCompaction(session.getBranch(), {
+			enabled: true,
+			reserveTokens: 16384,
+			keepRecentTokens: 100,
+		});
+		if (!preparation) throw new Error("Expected a preparation");
+		completeSimpleMock.mockReset().mockResolvedValue(response);
+		const out = await compact(
+			preparation,
+			model,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"medium",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"claude-session",
+		);
+		expect(out.firstKeptEntryId).toBe(kept);
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		const context: TranscriptContext = completeSimpleMock.mock.calls[0][1];
+		expect(context.messages.slice(0, -1)).toEqual([initial, ...before.slice(1, 3)]);
+		session.appendCompaction(out.summary, out.firstKeptEntryId, out.tokensBefore);
+		const after = current();
+		// The persisted system snapshot is timestamped at compaction.
+		expect(after[0]).toEqual({ ...before[0], timestamp: after[0].timestamp });
+		expect(after[0]).toMatchObject({ content: "initial\n\nupdated system", toolsAdded: [{ name: "edit" }] });
+		expect(after.slice(2)).toEqual(before.slice(3));
+	});
+
+	it("keeps an existing checkpoint when only the turn is new", async () => {
+		const out = await replay([], turn);
+		expect(out.summary).toBe(`prior checkpoint\n\n---\n\n**Turn Context (split turn):**\n\n${turn}`);
+	});
+
+	it("rejects a generic summary without a split-turn handoff", async () => {
+		await expect(
+			replay([...messages, response], "## Goal\nReview\n## Progress\nRAVEN-336\n## Critical Context\nBlocked"),
+		).rejects.toThrow("incomplete split-turn checkpoint");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
 	});
 });
 

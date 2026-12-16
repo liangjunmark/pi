@@ -131,11 +131,12 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	keepRecentTokens: 20000,
 };
 
-export type CompactionReplayPolicy = "standard" | "gpt" | "deepseek-flash";
+export type CompactionReplayPolicy = "standard" | "gpt" | "deepseek-flash" | "claude";
 
 /** Select the tested session-replay strategy for a model. */
 export function getCompactionReplayPolicy(model: Model<any>): CompactionReplayPolicy {
 	if (/^gpt-/i.test(model.id)) return "gpt";
+	if (model.api === "anthropic-messages" && /^claude-(haiku|sonnet|opus)-/.test(model.id)) return "claude";
 	if (model.provider === "cc-switch-deep-seek" && model.id === "deepseek-flash" && model.api === "openai-responses") {
 		return "deepseek-flash";
 	}
@@ -1083,8 +1084,9 @@ export async function compact(
 
 	const replayPolicy = getCompactionReplayPolicy(model);
 	if (sessionId && cacheContextMessages && replayPolicy !== "standard") {
-		// Preserve the latest request prefix only when there is room for the checkpoint.
-		const tail = preparation.cacheRetainedMessages ?? [];
+		// Claude summarizes only the prefix: later tasks can leak into the checkpoint,
+		// and later system/tool changes invalidate earlier cache breakpoints.
+		const tail = replayPolicy === "claude" ? [] : (preparation.cacheRetainedMessages ?? []);
 		let retained =
 			tokensBefore + Math.max(preparation.settings.reserveTokens, DEFAULT_COMPACTION_SETTINGS.reserveTokens) <=
 			model.contextWindow
@@ -1096,7 +1098,7 @@ export async function compact(
 			anchor = flashBoundaryAnchor(cacheContextMessages.at(-1));
 			if (!anchor) retained = [];
 		}
-		// System updates still determine the leading prompt and tools when the conversation is cut.
+		// GPT and Flash need the latest prompt and tools even on truncated replay.
 		const replayTail = retained.length ? retained : tail.filter((message) => message.role === "system");
 		let messages = await convertPrefix(
 			replayTail.length ? [...cacheContextMessages, ...replayTail] : cacheContextMessages,
@@ -1116,7 +1118,9 @@ export async function compact(
 			}
 		}
 		let instructions = replayInstructions(preparation, retained, customInstructions, anchor);
-		if (replayPolicy === "deepseek-flash") instructions += "\n\nDo not call tools. Return only the checkpoint.";
+		if (replayPolicy === "deepseek-flash" || replayPolicy === "claude") {
+			instructions += "\n\nDo not call tools. Return only the checkpoint.";
+		}
 		const context = normalizeContext({
 			messages: [
 				...messages,
@@ -1128,12 +1132,22 @@ export async function compact(
 			],
 		});
 		const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
-		// Flash shares the ordinary tool-enabled prefix only with the default tool choice.
+		// Claude can request tools despite the checkpoint instruction. Flash needs the default choice for caching.
 		options.disableContinuation = true;
-		if (replayPolicy === "gpt") options.toolChoice = "none";
+		if (replayPolicy === "gpt" || replayPolicy === "claude") options.toolChoice = "none";
 		const response = await requestSummary(model, context, options, streamFn, retry, callbacks);
 		const result = summaryResult(response);
 		if (!result.text.trim()) throw new Error("Summarization returned an empty checkpoint");
+		if (replayPolicy === "claude" && isSplitTurn && turnPrefixMessages.length > 0) {
+			const turn = messagesToSummarize.length ? result.text.indexOf(TURN_HEADING) : 0;
+			if (
+				turn < 0 ||
+				!result.text.includes("## Original Request", turn) ||
+				!result.text.includes("## Context Needed to Continue", turn)
+			) {
+				throw new Error("Summarization returned an incomplete split-turn checkpoint");
+			}
+		}
 		summary = result.text;
 		summaryUsage = result.usage;
 		if (isSplitTurn && turnPrefixMessages.length > 0 && messagesToSummarize.length === 0) {

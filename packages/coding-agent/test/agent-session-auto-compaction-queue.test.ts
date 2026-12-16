@@ -298,7 +298,9 @@ describe("AgentSession auto-compaction queue resume", () => {
 					type: "done",
 					reason: "stop",
 					message: {
-						...fauxAssistantMessage("compacted"),
+						...fauxAssistantMessage(
+							"## Original Request\nMessage to compact\n## Progress So Far\nPending\n## Context Needed to Continue\nSee retained response.",
+						),
 						api: summaryModel.api,
 						provider: summaryModel.provider,
 						model: summaryModel.id,
