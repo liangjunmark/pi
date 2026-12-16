@@ -76,6 +76,7 @@ import {
 	estimateProjectedContextTokens,
 	estimateTokens,
 	generateBranchSummary,
+	getCompactionReplayPolicy,
 	prepareCompaction,
 	shouldCompact,
 } from "./compaction/index.ts";
@@ -2972,7 +2973,9 @@ export class AgentSession {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		const request = await this._getSummarizationRequestAuth(model, signal);
 		const replay =
-			reason !== "overflow" && /^gpt-/i.test(request.model.id) && modelsAreEqual(request.model, this._limitsModel());
+			reason !== "overflow" &&
+			modelsAreEqual(request.model, this._limitsModel()) &&
+			getCompactionReplayPolicy(request.model) !== "standard";
 		return compact(
 			preparation,
 			request.model,

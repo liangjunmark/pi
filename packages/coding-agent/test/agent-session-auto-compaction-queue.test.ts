@@ -2,11 +2,18 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
-import { type AssistantMessage, createAssistantMessageEventStream, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import {
+	type AssistantMessage,
+	createAssistantMessageEventStream,
+	fauxAssistantMessage,
+	type Model,
+} from "@earendil-works/pi-ai";
 import { getModel, streamSimple } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { type CompactionPreparation, prepareCompaction } from "../src/core/compaction/index.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
@@ -79,6 +86,182 @@ describe("AgentSession auto-compaction queue resume", () => {
 			{ prompt_cache_key: "transformed" },
 			undefined,
 		);
+	});
+
+	it("locates a Flash boundary through the SDK's cloned context and shares request routing", async () => {
+		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		const modelRuntime = session.modelRuntime;
+		const model = {
+			...session.model!,
+			provider: "cc-switch-deep-seek",
+			id: "deepseek-flash",
+			api: "openai-responses",
+			reasoning: true,
+		};
+		session.dispose();
+		({ session } = await createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			model,
+			modelRuntime,
+			sessionManager,
+			settingsManager,
+			resourceLoader: createTestResourceLoader(),
+		}));
+		const agent = session.agent;
+		const transform = agent.transformContext!;
+		const transformed = vi.fn(transform);
+		agent.transformContext = transformed;
+		agent.sessionId = "normal-request-route";
+		agent.onPayload = () => ({ prompt_cache_key: "transformed" });
+		sessionManager.appendMessage({ role: "user", content: "Earlier task", timestamp: 1 });
+		sessionManager.appendMessage(fauxAssistantMessage("Earlier response with enough detail for the locator marker."));
+		sessionManager.appendMessage({ role: "user", content: "Keep this task", timestamp: 2 });
+		agent.state.messages = sessionManager.buildSessionContext().messages;
+		const requests = vi.fn();
+		let instruction = "";
+		agent.streamFunction = async (model, context, options) => {
+			const last = context.messages.at(-1);
+			if (Array.isArray(last?.content)) {
+				instruction = last.content
+					.filter((block) => block.type === "text")
+					.map((block) => block.text)
+					.join("");
+			}
+			requests(options?.sessionId, await options?.onPayload?.(context, model), options?.cacheRetention, options);
+			const stream = createAssistantMessageEventStream();
+			stream.push({ type: "done", reason: "stop", message: fauxAssistantMessage("checkpoint") });
+			return stream;
+		};
+		await session.compact();
+		expect(transformed).toHaveBeenCalledTimes(1);
+		const original = transformed.mock.calls[0][0];
+		const converted = await transformed.mock.results[0].value;
+		expect(converted).toEqual(original);
+		expect(converted.at(-2)).not.toBe(original.at(-2));
+		expect(converted.at(-1)).not.toBe(original.at(-1));
+		expect(requests).toHaveBeenCalledTimes(1);
+		const [sessionId, payload, cacheRetention, options] = requests.mock.calls[0];
+		expect(sessionId).toBe("normal-request-route");
+		expect(payload).toEqual({ prompt_cache_key: "transformed" });
+		expect(cacheRetention).toBeUndefined();
+		expect(options.disableContinuation).toBe(true);
+		expect(options).not.toHaveProperty("toolChoice");
+		expect(instruction).toContain("Do not call tools.");
+		expect(instruction).toContain("STOP at the end of the last assistant message ending with");
+	});
+
+	it("uses Flash replay for automatic threshold compaction", async () => {
+		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		const agent = session.agent;
+		agent.state.model = {
+			...session.model!,
+			provider: "cc-switch-deep-seek",
+			id: "deepseek-flash",
+			api: "openai-responses",
+			reasoning: true,
+		};
+		agent.sessionId = "auto-flash-route";
+		sessionManager.appendMessage({ role: "user", content: "Earlier task", timestamp: 1 });
+		sessionManager.appendMessage(fauxAssistantMessage("Earlier response with enough detail for the locator marker."));
+		sessionManager.appendMessage({ role: "user", content: "Keep this task", timestamp: 2 });
+		agent.state.messages = sessionManager.buildSessionContext().messages;
+		const capturedOptions: Record<string, unknown>[] = [];
+		let instruction = "";
+		agent.streamFunction = async (_model, context, options) => {
+			capturedOptions.push(options as Record<string, unknown>);
+			const last = context.messages.at(-1);
+			if (Array.isArray(last?.content)) {
+				instruction = last.content
+					.filter((block) => block.type === "text")
+					.map((block) => block.text)
+					.join("");
+			}
+			const stream = createAssistantMessageEventStream();
+			void Promise.resolve().then(() => {
+				stream.push({ type: "done", reason: "stop", message: fauxAssistantMessage("checkpoint") });
+			});
+			return stream;
+		};
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		session.agent.followUp({
+			role: "custom",
+			customType: "test",
+			content: [{ type: "text", text: "Queued custom" }],
+			display: false,
+			timestamp: Date.now(),
+		});
+		const runAutoCompaction = (
+			session as unknown as {
+				_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
+			}
+		)._runAutoCompaction.bind(session);
+		await expect(runAutoCompaction("threshold", false)).resolves.toBe(true);
+		expect(capturedOptions.at(-1)).toMatchObject({
+			sessionId: "auto-flash-route",
+			disableContinuation: true,
+		});
+		expect(capturedOptions.at(-1)).not.toHaveProperty("toolChoice");
+		expect(instruction).toContain("Do not call tools.");
+		expect(instruction).toContain("STOP at the end of the last assistant message ending with");
+	});
+
+	it("does not replay Flash on overflow or for a different model", async () => {
+		settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		const agent = session.agent;
+		const flashModel = {
+			...session.model!,
+			provider: "cc-switch-deep-seek",
+			id: "deepseek-flash",
+			api: "openai-responses",
+			reasoning: true,
+		};
+		agent.state.model = flashModel;
+		agent.sessionId = "auto-flash-route";
+		sessionManager.appendMessage({ role: "user", content: "Earlier task", timestamp: 1 });
+		sessionManager.appendMessage(fauxAssistantMessage("Earlier response with enough detail for the locator marker."));
+		sessionManager.appendMessage({ role: "user", content: "Keep this task", timestamp: 2 });
+		agent.state.messages = sessionManager.buildSessionContext().messages;
+		const preparation = prepareCompaction(
+			sessionManager.getBranch(),
+			settingsManager.getCompactionSettings(flashModel),
+		);
+		if (!preparation) throw new Error("Expected preparation");
+		const capturedOptions: Record<string, unknown>[] = [];
+		agent.streamFunction = async (_model, _context, options) => {
+			capturedOptions.push(options as Record<string, unknown>);
+			const stream = createAssistantMessageEventStream();
+			void Promise.resolve().then(() => {
+				stream.push({ type: "done", reason: "stop", message: fauxAssistantMessage("checkpoint") });
+			});
+			return stream;
+		};
+		const runDefaultCompaction = (
+			session as unknown as {
+				_runDefaultCompaction: (
+					preparation: CompactionPreparation,
+					model: Model<any>,
+					customInstructions: string | undefined,
+					signal: AbortSignal,
+					reason: "manual" | "threshold" | "overflow",
+				) => Promise<unknown>;
+			}
+		)._runDefaultCompaction.bind(session);
+		await runDefaultCompaction(preparation, flashModel, undefined, new AbortController().signal, "overflow");
+		let options = capturedOptions.at(-1);
+		expect(options?.cacheRetention).toBe("none");
+		expect(options?.disableContinuation).toBeUndefined();
+		expect(options?.toolChoice).toBeUndefined();
+		expect(options?.sessionId).not.toBe("auto-flash-route");
+
+		capturedOptions.length = 0;
+		const gptModel = { ...flashModel, provider: "unmatched-provider", id: "gpt-test", api: "openai-responses" };
+		await runDefaultCompaction(preparation, gptModel, undefined, new AbortController().signal, "manual");
+		options = capturedOptions.at(-1);
+		expect(options?.cacheRetention).toBe("none");
+		expect(options?.disableContinuation).toBeUndefined();
+		expect(options?.toolChoice).toBeUndefined();
+		expect(options?.sessionId).not.toBe("auto-flash-route");
 	});
 
 	it("should resume after threshold compaction when only agent-level queued messages exist", async () => {

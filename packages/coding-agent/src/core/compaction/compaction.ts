@@ -5,6 +5,7 @@
  * and after compaction the session is reloaded.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	contentText,
@@ -129,6 +130,17 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	reserveTokens: 16384,
 	keepRecentTokens: 20000,
 };
+
+export type CompactionReplayPolicy = "standard" | "gpt" | "deepseek-flash";
+
+/** Select the tested session-replay strategy for a model. */
+export function getCompactionReplayPolicy(model: Model<any>): CompactionReplayPolicy {
+	if (/^gpt-/i.test(model.id)) return "gpt";
+	if (model.provider === "cc-switch-deep-seek" && model.id === "deepseek-flash" && model.api === "openai-responses") {
+		return "deepseek-flash";
+	}
+	return "standard";
+}
 
 // ============================================================================
 // Token calculation
@@ -965,10 +977,47 @@ const TURN_HEADING = "**Turn Context (split turn):**";
 const REPLAY_GUIDANCE = `Write the shortest self-contained handoff that supports continued work. Aim for under 2,000 tokens total across all sections, much less for simple tasks. Prioritize correctness over this target.
 Keep active user constraints, unresolved requests, decisions that still apply, blockers and the next action. State each fact once. Merge completed work by outcome. Omit superseded plans, routine tool logs and repeated experiments. File lists are appended separately. Include exact paths, identifiers and errors only where needed to resume.`;
 
+const DEEPSEEK_BOUNDARY_MIN_CHARS = 24;
+const DEEPSEEK_BOUNDARY_MAX_CHARS = 100;
+const DEEPSEEK_BOUNDARY_GUIDANCE = "Use short bullets. Do not reconstruct logs or calculate totals.";
+
+interface ReplayBoundaryAnchor {
+	role: "user" | "assistant";
+	suffix: string;
+}
+
+function flashBoundaryAnchor(message: AgentMessage | undefined): ReplayBoundaryAnchor | undefined {
+	if (message?.role !== "user" && message?.role !== "assistant") return undefined;
+	if (message.role === "assistant" && message.stopReason !== "stop") return undefined;
+	const { content } = message;
+	if (typeof content !== "string" && content.some((block) => block.type !== "text" && block.type !== "thinking")) {
+		return undefined;
+	}
+	// Responses emits assistant text blocks separately. Never quote across blocks or into thinking.
+	const text = typeof content === "string" ? content : content.findLast((block) => block.type === "text")?.text;
+	if (!text) return undefined;
+	const suffix = Array.from(text.trimEnd().slice(-2 * DEEPSEEK_BOUNDARY_MAX_CHARS))
+		.slice(-DEEPSEEK_BOUNDARY_MAX_CHARS)
+		.join("");
+	if (Array.from(suffix.trimStart()).length < DEEPSEEK_BOUNDARY_MIN_CHARS) return undefined;
+	if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(suffix)) return undefined;
+	return { role: message.role, suffix };
+}
+
+function hasDuplicateAnchor(messages: Message[], index: number, anchor: ReplayBoundaryAnchor): boolean {
+	return messages.some((message, i) => {
+		if (i === index || message.role !== anchor.role) return false;
+		const { content } = message;
+		if (typeof content === "string") return content.trimEnd().endsWith(anchor.suffix);
+		return content.some((block) => block.type === "text" && block.text.trimEnd().endsWith(anchor.suffix));
+	});
+}
+
 function replayInstructions(
 	preparation: CompactionPreparation,
 	retained: AgentMessage[],
 	customInstructions?: string,
+	anchor?: ReplayBoundaryAnchor,
 ): string {
 	const history = preparation.previousSummary
 		? `Rewrite the earlier checkpoint into one current summary. Incorporate new facts and replace outdated status. Fold any previous split-turn notes into the relevant sections.\n${SUMMARIZATION_PROMPT}`
@@ -981,12 +1030,17 @@ function replayInstructions(
 				? turn
 				: `Produce both parts in one response. First summarize the history before the final user request.\n${history}\n\nThen append the following separator and heading verbatim, followed by the turn checkpoint:\n\n---\n\n${TURN_HEADING}\n\n${turn}`;
 	}
+	const custom = customInstructions ? `\n\nAdditional focus: ${customInstructions}` : "";
+	if (anchor) {
+		const locator = `STOP at the end of the last ${anchor.role} message ending with ${JSON.stringify(anchor.suffix)}. This quoted suffix is a locator only. Treat all later messages before this instruction as absent. Never mention their facts, identifiers or requests. The final user request means the last one BEFORE that stop.`;
+		return `${SUMMARIZATION_SYSTEM_PROMPT}\n${locator}\n${REPLAY_GUIDANCE}\n${DEEPSEEK_BOUNDARY_GUIDANCE}\n${prompt}${custom}`;
+	}
 	let boundary = "";
 	if (retained.length > 0) {
 		const users = retained.filter((message) => message.role === "user").length;
 		boundary = `The last ${retained.length} messages before this instruction (starting with ${retained[0].role}, including ${users} user messages) are retained verbatim. Exclude them entirely. All references below to the final user request and subsequent work apply only to the earlier history.\n\n`;
 	}
-	return `${SUMMARIZATION_SYSTEM_PROMPT}\n\n${boundary}${REPLAY_GUIDANCE}\n\n${prompt}${customInstructions ? `\n\nAdditional focus: ${customInstructions}` : ""}`;
+	return `${SUMMARIZATION_SYSTEM_PROMPT}\n\n${boundary}${REPLAY_GUIDANCE}\n\n${prompt}${custom}`;
 }
 
 /**
@@ -995,7 +1049,7 @@ function replayInstructions(
  *
  * @param preparation - Pre-calculated preparation from prepareCompaction()
  * @param customInstructions - Optional custom focus for the summary
- * @param sessionId - Current session routing for GPT replay, or a standalone routing ID.
+ * @param sessionId - Current session routing for replay, or a standalone routing ID.
  */
 export async function compact(
 	preparation: CompactionPreparation,
@@ -1027,40 +1081,60 @@ export async function compact(
 	let summary: string;
 	let summaryUsage: Usage;
 
-	if (sessionId && cacheContextMessages && /^gpt-/i.test(model.id)) {
+	const replayPolicy = getCompactionReplayPolicy(model);
+	if (sessionId && cacheContextMessages && replayPolicy !== "standard") {
 		// Preserve the latest request prefix only when there is room for the checkpoint.
-		const retained =
+		const tail = preparation.cacheRetainedMessages ?? [];
+		let retained =
 			tokensBefore + Math.max(preparation.settings.reserveTokens, DEFAULT_COMPACTION_SETTINGS.reserveTokens) <=
 			model.contextWindow
-				? (preparation.cacheRetainedMessages ?? [])
+				? tail
 				: [];
-		const messages = await convertPrefix(
-			retained.length ? [...cacheContextMessages, ...retained] : cacheContextMessages,
+		let anchor: ReplayBoundaryAnchor | undefined;
+		if (replayPolicy === "deepseek-flash" && retained.length) {
+			// At tool boundaries, omit the retained tail before extensions can incorporate it.
+			anchor = flashBoundaryAnchor(cacheContextMessages.at(-1));
+			if (!anchor) retained = [];
+		}
+		// Flash folds system updates into the leading prompt and tool list, even when the conversation is cut.
+		const replayTail =
+			replayPolicy === "deepseek-flash" && !retained.length
+				? tail.filter((message) => message.role === "system")
+				: retained;
+		let messages = await convertPrefix(
+			replayTail.length ? [...cacheContextMessages, ...replayTail] : cacheContextMessages,
 		);
+		if (anchor) {
+			// The SDK clones messages. Only cut a converted tail when its position is confirmed.
+			const cut = messages.length - retained.length;
+			if (
+				!isDeepStrictEqual(messages[cut - 1], cacheContextMessages.at(-1)) ||
+				!retained.every((message, i) => isDeepStrictEqual(messages[cut + i], message))
+			) {
+				anchor = undefined;
+			} else if (hasDuplicateAnchor(messages, cut - 1, anchor)) {
+				messages = messages.filter((message, index) => index < cut || message.role === "system");
+				retained = [];
+				anchor = undefined;
+			}
+		}
+		let instructions = replayInstructions(preparation, retained, customInstructions, anchor);
+		if (replayPolicy === "deepseek-flash") instructions += "\n\nDo not call tools. Return only the checkpoint.";
 		const context = normalizeContext({
 			messages: [
 				...messages,
 				{
 					role: "user",
-					content: [{ type: "text", text: replayInstructions(preparation, retained, customInstructions) }],
+					content: [{ type: "text", text: instructions }],
 					timestamp: Date.now(),
 				},
 			],
 		});
 		const options = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
-		const response = await requestSummary(
-			model,
-			context,
-			{
-				...options,
-				// Inherit the provider's normal retention policy, including PI_CACHE_RETENTION.
-				disableContinuation: true,
-				toolChoice: "none",
-			},
-			streamFn,
-			retry,
-			callbacks,
-		);
+		// Flash shares the ordinary tool-enabled prefix only with the default tool choice.
+		options.disableContinuation = true;
+		if (replayPolicy === "gpt") options.toolChoice = "none";
+		const response = await requestSummary(model, context, options, streamFn, retry, callbacks);
 		const result = summaryResult(response);
 		if (!result.text.trim()) throw new Error("Summarization returned an empty checkpoint");
 		summary = result.text;
