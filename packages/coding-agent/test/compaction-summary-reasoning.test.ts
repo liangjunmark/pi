@@ -167,6 +167,53 @@ describe("generateSummary reasoning options", () => {
 		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([0, 1])("keeps GPT prompt and tools %i tokens above the full replay limit", async (over) => {
+		const preparation = replayPreparation();
+		const prefix = preparation.cacheContextMessages!;
+		const tail = preparation.cacheRetainedMessages!;
+		const tool = { name: "read", description: "Read a file", parameters: { type: "object" } };
+		const update: AgentMessage = {
+			role: "system",
+			content: "",
+			sections: { model: "Flash" },
+			toolsAdded: [tool],
+			timestamp: 4,
+		};
+		const switchBack: AgentMessage = {
+			role: "system",
+			content: "extra instructions",
+			sections: { model: "GPT" },
+			toolsRemoved: [{ name: "read" }],
+			toolsAdded: [{ ...tool, name: "edit" }],
+			timestamp: 6,
+		};
+		tail.push(
+			update,
+			mockToolCallResponse,
+			{
+				role: "toolResult",
+				toolName: "read",
+				toolCallId: "tool-call-1",
+				content: [{ type: "text", text: "retained result" }],
+				isError: false,
+				timestamp: 5,
+			},
+			switchBack,
+		);
+		preparation.tokensBefore = gptModel.contextWindow - 16384 + over;
+		const transcript = [...prefix, ...tail];
+		const ordinary = collapseSystemMessages(normalizeContext({ messages: convertToLlm(transcript) }));
+		const result = await replay(preparation);
+		expect(result.firstKeptEntryId).toBe("4");
+		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+		const context: TranscriptContext = completeSimpleMock.mock.calls[0][1];
+		expect(collapseSystemMessages(context).messages.slice(0, -1)).toEqual(
+			ordinary.messages.slice(0, over ? prefix.length : undefined),
+		);
+		expect(context.messages.slice(0, -1)).toEqual(over ? [...prefix, update, switchBack] : transcript);
+		expect(JSON.stringify(context.messages.at(-1)).includes("are retained verbatim")).toBe(over === 0);
+	});
+
 	it("updates the GPT checkpoint once and keeps the requested handoff structure", async () => {
 		const preparation = replayPreparation();
 		preparation.previousSummary = "previous marker";

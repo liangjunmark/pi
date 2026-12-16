@@ -1096,11 +1096,8 @@ export async function compact(
 			anchor = flashBoundaryAnchor(cacheContextMessages.at(-1));
 			if (!anchor) retained = [];
 		}
-		// Flash folds system updates into the leading prompt and tool list, even when the conversation is cut.
-		const replayTail =
-			replayPolicy === "deepseek-flash" && !retained.length
-				? tail.filter((message) => message.role === "system")
-				: retained;
+		// System updates still determine the leading prompt and tools when the conversation is cut.
+		const replayTail = retained.length ? retained : tail.filter((message) => message.role === "system");
 		let messages = await convertPrefix(
 			replayTail.length ? [...cacheContextMessages, ...replayTail] : cacheContextMessages,
 		);
